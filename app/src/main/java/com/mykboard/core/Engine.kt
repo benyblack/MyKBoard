@@ -67,6 +67,14 @@ class Engine(val lang: Lang, private val primary: Language, private val secondar
         if (' ' in previous) user.addPair(previous, word)
     }
 
+    /** Takes back [learn] with the same arguments, for a word the user returned to. */
+    fun unlearn(word: String, times: Int = 1, previous: String? = null) {
+        user.remove(word, times, ::isOffered)
+        if (previous == null) return
+        user.removePair(previous.substringAfterLast(' '), word)
+        if (' ' in previous) user.removePair(previous, word)
+    }
+
     /** The user rejected a correction. Once may be a slip of the finger, so it takes two to learn the word. */
     fun rejectCorrection(typed: String) = learn(typed)
 

@@ -20,6 +20,7 @@ Then open MyKBoard and follow the two buttons at the top.
 
 - Glide across letters to write a word; the strip shows alternatives. Backspace removes the whole glided word.
 - The strip also guesses the next word, from the one before it and from phrases you have used.
+- Backspace right after a finished word brings its suggestions back, to pick another one.
 - Drag left from backspace to delete whole words; drag back to restore them.
 - Smiley: emoji (hold one for skin tones). Three dots: clipboard history, voice typing, one-handed keyboard, settings.
 - Voice typing hands over to Google's voice keyboard, which must be turned on in Android's keyboard settings.

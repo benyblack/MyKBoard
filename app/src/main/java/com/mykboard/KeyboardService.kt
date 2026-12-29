@@ -78,6 +78,23 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
     /** Set right after an autocorrection, so that backspace can undo it. */
     private var undo: Correction? = null
 
+    private class Learned(val word: String, val times: Int, val previous: String?)
+
+    /** A word made final with a space after it. Its [glide] is recorded once the user goes on. */
+    private class Finished(
+        val word: String, val previous: String?, val suggestions: List<String>, val learned: Learned?, val glide: GlideLog.Entry?,
+    )
+
+    /** Set right after a word and its space, so that backspace can take the word up again. */
+    private var finished: Finished? = null
+
+    /**
+     * The word as it was when backspace returned to it, and how often it still has to be learned. It was fine
+     * before, so it isn't corrected unless it changes.
+     */
+    private class Resumed(val word: String, val times: Int)
+    private var resumed: Resumed? = null
+
     /** The space before the cursor was added by the keyboard, so punctuation may replace it. */
     private var autoSpace = false
     private var lastSpaceAt = 0L
@@ -181,6 +198,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         forgetDialog = null
         super.onFinishInputView(finishingInput)
         finishWord(correct = false)
+        settle()
         Dictionaries.save(this)
     }
 
@@ -198,13 +216,22 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         }
     }
 
+    /** Call [predictNext] after this. */
     private fun resetWord() {
         word = ""
         glided = false
-        undo = null
+        resumed = null
+        settle()
         autoSpace = false
         glideRecord = null
-        clearSuggestions()
+        dropSuggestions()
+    }
+
+    /** The user went on, so backspace no longer returns to the last word. */
+    private fun settle() {
+        undo = null
+        finished?.glide?.let { Dictionaries.record(this, it) }
+        finished = null
     }
 
     // --- Context --------------------------------------------------------------------------------------
@@ -231,14 +258,12 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
     }
 
     private val prediction = Runnable {
+        if (word.isNotEmpty()) return@Runnable
         val engine = engine
-        if (word.isNotEmpty() || !spaces || !prefs.nextWords || engine == null) return@Runnable
+        if (!spaces || !prefs.nextWords || engine == null) return@Runnable clearSuggestions()
         val before = ic?.getTextBeforeCursor(64, 0)?.toString()
         val typed = justTyped?.takeIf { before.isNullOrEmpty() || SystemClock.uptimeMillis() - justTypedAt < 300 }
-        if (typed == null && before?.lastOrNull()?.isLetterOrDigit() == true) {
-            if (predicting) clearSuggestions()
-            return@Runnable
-        }
+        if (typed == null && before?.lastOrNull()?.isLetterOrDigit() == true) return@Runnable clearSuggestions()
         val context = typed ?: before?.let { Engine.context(it) }
         engine.mixSecondary = prefs.mixEnglish
         val request = ++generation
@@ -281,7 +306,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
     private fun type(text: String, x: Float, y: Float) {
         justTyped = null
         val ic = ic ?: return
-        undo = null
+        settle()
         if (!composes) {
             ic.commitText(text, 1)
         } else if (text[0].isLetter() || word.isNotEmpty() && !glided && isWordPart(text)) {
@@ -291,6 +316,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
                 ic.commitText(" ", 1)
             }
             autoSpace = false
+            glideRecord = null // no longer the glided word
             if (word.isEmpty()) previous = contextHere(insideWord = false)
             touches.add(word.length, x, y)
             word += text
@@ -309,7 +335,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
                 ic.commitText(text, 1)
             }
             ic.endBatchEdit()
-            clearSuggestions()
+            dropSuggestions()
             predictNext()
         }
         afterCharacter()
@@ -328,7 +354,8 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         val now = SystemClock.uptimeMillis()
         ic.beginBatchEdit()
         val hadWord = word.isNotEmpty()
-        val corrected = finishWord(correct = true)
+        settle()
+        val corrected = finishWord(correct = true, spaceFollows = true)
         val before = if (hadWord || !spaces || now - lastSpaceAt > 600) "" else ic.getTextBeforeCursor(2, 0) ?: ""
         if (before.length == 2 && before[1] == ' ' && before[0].isLetterOrDigit()) {
             ic.deleteSurroundingText(1, 0)
@@ -341,7 +368,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         autoSpace = false
         lastSpaceAt = now
         rememberTyped(if (hadWord) previous else null)
-        clearSuggestions()
+        dropSuggestions()
         if (page != Action.LETTERS && composes) showPage(Action.LETTERS)
         updateAutoShift()
         predictNext()
@@ -351,7 +378,9 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         justTyped = null
         val ic = ic ?: return
         val undoing = undo
+        val last = finished
         undo = null
+        finished = null
         autoSpace = false
         when {
             undoing != null && ic.getTextBeforeCursor(undoing.committed.length + 1, 0)?.toString() == undoing.committed + " " -> {
@@ -366,26 +395,71 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
                 resetWord()
             }
             word.isNotEmpty() -> {
+                glideRecord = null
                 word = word.dropLast(1)
                 if (word.isEmpty()) {
                     ic.commitText("", 1)
-                    clearSuggestions()
+                    dropSuggestions()
                 } else {
                     ic.setComposingText(word, 1)
                     requestSuggestions()
                 }
             }
-            !ic.getSelectedText(0).isNullOrEmpty() -> ic.commitText("", 1)
+            !ic.getSelectedText(0).isNullOrEmpty() -> {
+                last?.glide?.let { Dictionaries.record(this, it) }
+                ic.commitText("", 1)
+            }
             else -> {
-                val before = ic.getTextBeforeCursor(32, 0)
-                if (before.isNullOrEmpty()) sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
-                else ic.deleteSurroundingText(lastCharacterLength(before.toString()), 0)
+                val before = ic.getTextBeforeCursor(128, 0)?.toString().orEmpty()
+                val typing = view?.visibility == View.VISIBLE // rather than in a panel
+                val returns = last != null && typing && before.endsWith(last.word + " ")
+                if (!returns) last?.glide?.let { Dictionaries.record(this, it) }
+                if (before.isEmpty()) {
+                    sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                } else {
+                    val length = lastCharacterLength(before)
+                    ic.beginBatchEdit()
+                    ic.deleteSurroundingText(length, 0)
+                    if (returns) resume(ic, last!!) else if (typing) resumeWordBefore(ic, before.dropLast(length))
+                    ic.endBatchEdit()
+                }
             }
         }
         if (word.isEmpty()) {
             updateAutoShift()
             predictNext()
         }
+    }
+
+    /** Takes up the word just finished, with the suggestions it had, as if it had not been chosen yet. */
+    private fun resume(ic: InputConnection, last: Finished) {
+        last.learned?.let { engine?.unlearn(it.word, it.times, it.previous) }
+        resume(ic, last.word, last.previous, last.learned?.times ?: 1)
+        glideRecord = last.glide
+        if (last.suggestions.isEmpty()) return requestSuggestions()
+        dropSuggestions()
+        // The word itself first, as that is what space will commit.
+        suggestions = (listOf(last.word) + last.suggestions.take(STRIP)).distinct()
+        view?.setSuggestions(suggestions.take(STRIP), emphasise = true)
+    }
+
+    /** Takes up an earlier word if the cursor, with [before] in front of it, is now right after it. */
+    private fun resumeWordBefore(ic: InputConnection, before: String) {
+        if (!composes || ic.getTextAfterCursor(1, 0)?.firstOrNull()?.isLetterOrDigit() == true) return
+        val text = LAST_WORD.find(before)?.value ?: return
+        resume(ic, text, Engine.context(before.dropLast(text.length)), times = 0)
+        requestSuggestions()
+    }
+
+    /** Makes [text], which must be right before the cursor, the word being entered again. */
+    private fun resume(ic: InputConnection, text: String, context: String?, times: Int) {
+        ic.deleteSurroundingText(text.length, 0)
+        ic.setComposingText(text, 1)
+        word = text.replace('’', '\'')
+        previous = context
+        touches.clear()
+        resumed = Resumed(word, times)
+        updateAutoShift()
     }
 
     override fun onDeleteWords(total: Int) {
@@ -395,7 +469,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
             ic.finishComposingText()
             resetWord()
         }
-        undo = null
+        settle()
         autoSpace = false
         while (deleted.size < total) {
             val before = ic.getTextBeforeCursor(128, 0)?.toString().orEmpty()
@@ -409,7 +483,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
 
     override fun onDeleteWordsEnd() {
         deleted.clear()
-        clearSuggestions()
+        dropSuggestions()
         updateAutoShift()
         predictNext()
     }
@@ -430,24 +504,26 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         justTyped = null
         val ic = ic ?: return
         finishWord(correct = false)
-        undo = null
+        settle()
         autoSpace = false
-        clearSuggestions()
+        dropSuggestions()
         when (val action = currentInputEditorInfo?.let(::enterAction) ?: EditorInfo.IME_ACTION_NONE) {
             EditorInfo.IME_ACTION_NONE, EditorInfo.IME_ACTION_UNSPECIFIED -> sendKeyChar('\n')
             else -> ic.performEditorAction(action)
         }
         updateAutoShift()
+        predictNext()
     }
 
     override fun onMoveCursor(steps: Int) {
         justTyped = null
         finishWord(correct = false)
-        undo = null
+        settle()
         autoSpace = false
-        clearSuggestions()
+        dropSuggestions()
         val key = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         repeat(kotlin.math.abs(steps)) { sendDownUpKeyEvents(key) }
+        predictNext()
     }
 
     // --- Shift, pages, languages --------------------------------------------------------------------
@@ -491,7 +567,8 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         val next = Lang.after(lang, prefs.languages)
         if (next == lang) return showKeyboardPicker()
         finishWord(correct = false)
-        clearSuggestions()
+        settle()
+        dropSuggestions()
         lang = next
         prefs.lang = next
         view?.shift = Shift.OFF
@@ -523,7 +600,8 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
 
     private fun showPanel(show: PanelView.() -> Unit) {
         finishWord(correct = false)
-        clearSuggestions()
+        settle()
+        dropSuggestions()
         panel?.show()
         view?.visibility = View.INVISIBLE
     }
@@ -536,7 +614,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
 
     override fun onPanelText(text: String) {
         justTyped = null
-        undo = null
+        settle()
         autoSpace = false
         ic?.commitText(text, 1)
     }
@@ -564,29 +642,38 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
     // --- Words --------------------------------------------------------------------------------------
 
     /** Makes the current word final. Returns the correction if autocorrect changed it. */
-    private fun finishWord(correct: Boolean): Correction? {
+    private fun finishWord(correct: Boolean, spaceFollows: Boolean = false): Correction? {
         if (word.isEmpty()) return null
         val typed = word
+        val returned = resumed?.takeIf { it.word == typed }
         var result = typed
-        if (correct && !glided && corrects && prefs.autocorrect) {
+        if (correct && !glided && returned == null && corrects && prefs.autocorrect) {
             val tap = tapResult?.takeIf { it.typed == typed } ?: engine?.tap(typed, previous, touches = touches.of(typed.length))
             tap?.correction?.let { result = it }
         }
         // An unchanged word is already in the field. Committing it would write it twice if the app or
         // Android has finalised it in the meantime, as happens when the keyboard closes.
         if (result == typed) ic?.finishComposingText() else ic?.commitText(result, 1)
-        learn(result)
-        if (glided) keepRecord(result)
+        val learned = learn(result, returned?.times ?: 1)
+        if (spaceFollows && result == typed && returned?.times != 0) {
+            // Suggestions for fewer letters may still be on show.
+            val current = glided || returned != null || tapResult?.typed == typed
+            finished = Finished(result, previous, if (current) suggestions else emptyList(), learned, chosen(result))
+        } else {
+            keepRecord(result)
+        }
         previous = contextAfter(result)
         word = ""
         glided = false
+        resumed = null
         tapResult = null
         return if (result != typed) Correction(typed, result) else null
     }
 
-    private fun learn(text: String, times: Int = 1) {
-        if (!learns || text.none { it.isLetter() } || text.any { it.isDigit() || it.isWhitespace() } || text.length < 2 && !lang.rtl && !isWord(text)) return
-        engine?.learn(learnable(text), times, previous)
+    private fun learn(text: String, times: Int = 1): Learned? {
+        val engine = engine ?: return null
+        if (times == 0 || !learns || text.none { it.isLetter() } || text.any { it.isDigit() || it.isWhitespace() } || text.length < 2 && !lang.rtl && !isWord(text)) return null
+        return Learned(learnable(text), times, previous).also { engine.learn(it.word, times, previous) }
     }
 
     /** The context once [text] follows [previous]. A correction can be two words, as in «فکر کردم». */
@@ -594,10 +681,13 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
 
     private fun isWord(text: String) = engine?.isKnown(text) == true
 
-    private fun keepRecord(chosen: String) {
-        glideRecord?.let { Dictionaries.record(this, GlideLog.Entry(it.lang, chosen, it.first, it.previous, it.xs, it.ys)) }
-        glideRecord = null
+    private fun keepRecord(text: String) {
+        chosen(text)?.let { Dictionaries.record(this, it) }
     }
+
+    /** Takes the last glide, with the word the user settled on. */
+    private fun chosen(text: String): GlideLog.Entry? =
+        glideRecord?.let { GlideLog.Entry(it.lang, text, it.first, it.previous, it.xs, it.ys) }.also { glideRecord = null }
 
     /** "Hello" at the start of a sentence teaches "hello"; unknown capitalised words stay names. */
     private fun learnable(text: String) = engine?.usualForm(text) ?: text
@@ -628,7 +718,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         previous = glidePrevious
         predicting = false
         glideRecord = if (prefs.recordGlides && learns) GlideLog.Entry(lang, word, word, previous, xs, ys) else null
-        undo = null
+        settle()
         autoSpace = false
         ic.setComposingText(word, 1)
         ic.endBatchEdit()
@@ -656,7 +746,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
     }
 
     private fun requestSuggestions() {
-        val engine = engine ?: return
+        val engine = engine ?: return clearSuggestions()
         engine.mixSecondary = prefs.mixEnglish
         val typed = word
         val context = previous
@@ -676,18 +766,26 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
     }
 
     private fun showTapResult(result: Engine.TapResult) {
-        val replaces = corrects && prefs.autocorrect && result.correction != null
+        val replaces = corrects && prefs.autocorrect && result.correction != null && result.typed != resumed?.word
         // First what space will commit, then the literal text, then the rest.
         val words = (if (replaces) listOf(result.correction!!, result.typed) else listOf(result.typed)) + result.words
         suggestions = words.distinct()
         view?.setSuggestions(suggestions.take(STRIP), emphasise = true)
     }
 
-    private fun clearSuggestions() {
+    /**
+     * Forgets the suggestions, but leaves the old words in the strip until [predictNext] or [requestSuggestions]
+     * has new ones, a moment later. An empty strip shows the tools, which would flash up after every word.
+     */
+    private fun dropSuggestions() {
         generation++
         suggestions = emptyList()
         predicting = false
         tapResult = null
+    }
+
+    private fun clearSuggestions() {
+        dropSuggestions()
         view?.setSuggestions(emptyList(), emphasise = false)
     }
 
@@ -696,6 +794,8 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         val ic = ic ?: return
         if (word.isEmpty() && !predicting) return
         val literal = !predicting && !glided && picked == word
+        // Choosing the text as typed is a deliberate "this is a word".
+        val times = resumed?.takeIf { it.word == picked && it.times > 0 }?.times ?: if (literal) 2 else 1
         ic.beginBatchEdit()
         if (predicting) {
             previous = contextHere(insideWord = true)
@@ -705,11 +805,10 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
         ic.commitText(picked, 1)
         if (spaces) ic.commitText(" ", 1)
         ic.endBatchEdit()
-        // Choosing the text as typed is a deliberate "this is a word".
-        learn(picked, if (literal) 2 else 1)
+        val last = Finished(picked, previous, suggestions, learn(picked, times), chosen(picked))
         val next = contextAfter(picked)
-        if (glided) keepRecord(picked)
         resetWord()
+        finished = last
         autoSpace = spaces
         rememberTyped(if (spaces) next else null)
         if (view?.shift == Shift.ON) view?.shift = Shift.OFF
@@ -760,6 +859,9 @@ class KeyboardService : InputMethodService(), KeyboardView.Listener, PanelView.L
 
         /** The last word with the spaces after it, or a run of anything else. */
         val LAST_CHUNK = Regex("""\S+\s*$|\s+$""")
+
+        /** A word at the end, with letters, marks, digits, apostrophes and half-spaces, starting with a letter. */
+        val LAST_WORD = Regex("(?<![\\p{L}\\p{M}\\p{N}'’\u200C])\\p{L}[\\p{L}\\p{M}\\p{N}'’\u200C]*$")
         val ENDS_WORD = setOf(".", ",", "!", "?", ";", ":", "،", "؛", "؟", "…", ")")
         val PASSWORDS = setOf(
             InputType.TYPE_TEXT_VARIATION_PASSWORD, InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,

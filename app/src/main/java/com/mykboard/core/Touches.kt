@@ -9,6 +9,8 @@ class Touches(val xs: FloatArray, val ys: FloatArray) {
         private var ys = FloatArray(32)
         private var size = 0
 
+        fun clear() { size = 0 }
+
         /** The word had [length] characters and gets one more. */
         fun add(length: Int, x: Float, y: Float) {
             if (length >= xs.size) { xs = xs.copyOf(length * 2); ys = ys.copyOf(length * 2) }

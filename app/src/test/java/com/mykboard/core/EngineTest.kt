@@ -76,6 +76,23 @@ class EngineTest {
         assertNull(en.tap("teh").correction)
     }
 
+    @Test fun unlearnsAWordTheUserReturnedTo() {
+        val en = Support.engine(Lang.EN)
+        fun lines() = en.user.dump().lines().filter { it.isNotEmpty() }.toSet()
+        en.learn("zorbly", previous = "good morning")
+        val before = lines()
+        en.learn("zorbly", 2, "good morning")
+        en.learn("hello", previous = "<s>")
+        assertTrue("zorbly" in en.tap("zorbl").words)
+        en.unlearn("hello", previous = "<s>")
+        en.unlearn("zorbly", 2, "good morning")
+        assertEquals(before, lines())
+        assertTrue("zorbly" !in en.tap("zorbl").words)
+        en.unlearn("zorbly", 2, "good morning")
+        en.unlearn("neverseen", previous = "good")
+        assertEquals(emptySet<String>(), lines())
+    }
+
     @Test fun forgetsOneWord() {
         val en = Support.engine(Lang.EN)
         en.learn("teh", 2, "don't")

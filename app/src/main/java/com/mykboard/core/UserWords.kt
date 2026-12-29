@@ -38,6 +38,28 @@ class UserWords(private val geometry: KeyGeometry) {
         version++
     }
 
+    /** Takes back [add]. */
+    @Synchronized fun remove(word: String, times: Int, offered: (String) -> Boolean) {
+        val before = counts[word] ?: return
+        if (before > times) counts[word] = before - times else counts.remove(word)
+        version++
+        if (before >= LEARNED && !offered(word)) rebuild(offered)
+    }
+
+    /** Takes back [addPair]. */
+    @Synchronized fun removePair(previous: String, next: String) {
+        val followers = pairs[previous.lowercase()] ?: return
+        val n = followers[next] ?: return
+        if (n > 1) {
+            followers[next] = n - 1
+        } else {
+            followers.remove(next)
+            pairCount--
+            if (followers.isEmpty()) pairs.remove(previous.lowercase())
+        }
+        version++
+    }
+
     /** Words that followed [previous], with counts. */
     @Synchronized fun followers(previous: String): Map<String, Int> = HashMap(followersOf(previous))
 
